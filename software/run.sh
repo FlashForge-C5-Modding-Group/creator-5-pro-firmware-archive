@@ -6,8 +6,10 @@
 
 set -x
 
+USB_UPDATE=1
 WORK_DIR=`dirname $0`
 GCODE_DIR="/usr/data/gcodes"
+disk_control_version="1.0.0"
 
 #检测机器的架构,错误马上退出
 CHECH_ARCH=`uname -m`
@@ -70,6 +72,12 @@ remove_file()
 
 update_control()
 {
+	cd /usr/prog/PROGRAM/control/
+	rm /usr/prog/PROGRAM/control/*.xz
+	sync
+	disk_control_version=`ls | sort -rV | head -n 1`
+	echo "disk control version is: ${disk_control_version}"
+	
 	rm /usr/prog/PROGRAM/control/* -rf
 	mv $WORK_DIR/control/*  /usr/prog/PROGRAM/control/
 	sync
@@ -78,6 +86,10 @@ update_control()
 
 update_kernel()
 {
+	cd /usr/prog/PROGRAM/kernel/
+	disk_kernel_version=`ls | sort -rV | head -n 1`
+	echo "disk kernel version is: ${disk_kernel_version}"
+	
 	cd $WORK_DIR/kernel
 	kernel_version=`ls | sort -rV | head -n 1`
 	cd $WORK_DIR
@@ -118,6 +130,10 @@ update_kernel()
 
 update_library() 
 {
+	cd /usr/prog/PROGRAM/library/
+	disk_library_version=`ls | sort -rV | head -n 1`
+	echo "disk library version is: ${disk_library_version}"
+	
 	cd $WORK_DIR/library
 	library_version=`ls | sort -rV | head -n 1`
 	cd $WORK_DIR
@@ -270,6 +286,13 @@ update_completed()
 
 }
 
+version_ge()
+{
+	case "$1" in
+		''|*[!0-9.]*) return 1 ;;
+	esac
+	[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" = "$2" ]
+}
 
 remove_file
 update_control
@@ -279,6 +302,18 @@ update_firmware
 update_camera
 update_completed
 
+sync
+sync
 sleep 3
+
+# 升级后的 control 版本 >= 1.3.3 时, 由本脚本自行重启设备
+if version_ge "${disk_control_version}" "1.3.3" ;then
+	echo "control version ${disk_control_version} >= 1.3.3, restart printer"
+	sleep 5
+	# restart printer
+	reboot -f
+else
+	echo "control version ${disk_control_version} < 1.3.3, skip restart"
+fi
 
 exit 0

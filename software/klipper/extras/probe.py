@@ -439,6 +439,7 @@ class ProbePointsHelper:
         self.lift_speed = self.speed
         self.probe_offsets = (0., 0., 0.)
         self.manual_results = []
+        self.bed_mesh_calibrate_cancel = False
     def minimum_points(self,n):
         if len(self.probe_points) < n:
             raise self.printer.config_error(
@@ -495,6 +496,7 @@ class ProbePointsHelper:
                              " probe's z_offset")
         probe_session = probe.start_probe_session(gcmd)
         probe_num = 0
+        self.bed_mesh_calibrate_cancel = False
         while 1:
             self._raise_tool(not probe_num)
             if probe_num >= len(self.probe_points):
@@ -507,6 +509,10 @@ class ProbePointsHelper:
             self._move_next(probe_num)
             probe_session.run_probe(gcmd)
             probe_num += 1
+            if self.bed_mesh_calibrate_cancel:
+                gcmd.respond_info("Bed mesh calibrate be cancelled")
+                break
+        self.bed_mesh_calibrate_cancel = False
         probe_session.end_probe_session()
     def _manual_probe_start(self):
         self._raise_tool(not self.manual_results)

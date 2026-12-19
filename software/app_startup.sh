@@ -9,6 +9,23 @@ insmod /usr/prog/modules/soc_mcu.ko enable_jtag_debug=1
 #wait for USB
 sleep 2
 
+#读取软件版本号(工厂升级完成后写入),文件不存在或读取失败时为空
+DISK_SOFTWARE_VERSION=""
+VERSION_FILE=/usr/prog/VERSION
+if [ -f ${VERSION_FILE} ]; then
+	if [ -r ${VERSION_FILE} ]; then
+		DISK_SOFTWARE_VERSION=`cat ${VERSION_FILE} 2>/dev/null | head -n 1 | tr -d '\r\n'`
+		if [ -z "${DISK_SOFTWARE_VERSION}" ]; then
+			echo "warning: ${VERSION_FILE} is empty"
+		fi
+	else
+		echo "warning: ${VERSION_FILE} is not readable"
+	fi
+else
+	echo "warning: ${VERSION_FILE} not found"
+fi
+echo "software version: ${DISK_SOFTWARE_VERSION}"
+
 if [ ! -d /usr/prog/etc ];then
         cp -rf /etc /usr/prog/
         sync
@@ -34,11 +51,29 @@ do
         echo "mount /dev/sda or /dev/sda$i to /mnt failed"
         continue
   else
+		# Creator5Pro-2.0.2.4-1.3.2-20261119.tgz
   		ls -1t /mnt/Creator5Pro-*.tgz
 		if [ $? -eq 0 ];then
 			UPDATEFILE=`ls -1t /mnt/Creator5Pro-*.tgz | head -n 1`
 			if [ -f $UPDATEFILE ];then
 				echo "find update file: ${UPDATEFILE}"
+				#从文件名中截取版本号,如 Creator5Pro-2.0.2.4-1.3.2-20261119.tgz -> 2.0.2.4
+				FILE_NAME=`basename ${UPDATEFILE}`
+				TMP_NAME=${FILE_NAME%.tgz}
+				TMP_NAME=${TMP_NAME#Creator5Pro-}
+				USB_SOFTWARE_VERSION=${TMP_NAME%%-*}
+				echo "usb software version: ${USB_SOFTWARE_VERSION}, disk software version: ${DISK_SOFTWARE_VERSION}"
+				if [ -z "${DISK_SOFTWARE_VERSION}" ];then
+					echo "warning: no software version recorded on disk, skip version check"
+				elif [ "${USB_SOFTWARE_VERSION}" = "${DISK_SOFTWARE_VERSION}" ];then
+					#版本相同,不执行升级流程,直接继续后续启动流程
+					echo "software version is the same, skip update"
+					umount /mnt
+					break
+				else
+					echo "software version is different, need to update"
+				fi
+
 				rm -rf /usr/data/update
 				cp -a ${UPDATEFILE} /usr/data/
 				if [ $? -ne 0 ];then
@@ -63,6 +98,7 @@ do
 					#fi
 					sync
 					rm -rf ${SRCFILE}
+					rm /usr/prog/VERSION
 					chmod a+x /usr/data/update/runFirmwareExe.sh
 					/usr/data/update/runFirmwareExe.sh ${MACHINE} ${PID}
 					if [ $? -eq 0 ];then
@@ -77,7 +113,25 @@ do
 			fi
 		fi
 
+		# software-2.0.2.4.tar.xz
         if [ -f /mnt/runFirmwareExe.sh ]; then
+             #从文件名中截取版本号,如 software-2.0.2.4.tar.xz -> 2.0.2.4
+             USB_SOFTWARE_VERSION=""
+             SRC_FILE_NAME=`ls -1t /mnt/software-*.tar.xz 2>/dev/null | head -n 1`
+             if [ -n "${SRC_FILE_NAME}" ];then
+                 TMP_NAME=`basename ${SRC_FILE_NAME}`
+                 TMP_NAME=${TMP_NAME%.tar.xz}
+                 TMP_NAME=${TMP_NAME#software-}
+                 USB_SOFTWARE_VERSION=${TMP_NAME%%-*}
+                 echo "usb software version: ${USB_SOFTWARE_VERSION}, disk software version: ${DISK_SOFTWARE_VERSION}"
+                 #版本相同,不执行升级流程,直接继续后续启动流程
+                 if [ -n "${DISK_SOFTWARE_VERSION}" ] && [ "${USB_SOFTWARE_VERSION}" = "${DISK_SOFTWARE_VERSION}" ];then
+                      echo "software version is the same, skip update"
+                      umount /mnt
+                      break
+                 fi
+             fi
+			 rm /usr/prog/VERSION
              chmod a+x /mnt/runFirmwareExe.sh
              /mnt/runFirmwareExe.sh ${MACHINE} ${PID}
 			 if [ $? -eq 0 ];then
@@ -165,6 +219,10 @@ export LD_LIBRARY_PATH=/usr/prog/libzip-1.10.1/lib:$LD_LIBRARY_PATH
 
 /usr/prog/bin/sys_start.sh &
 chmod a+x /usr/prog/bin/mencoder
+
+# 删除升级标识文件-USB升级
+rm /usr/prog/VERSION
+sync
 
 insmod /usr/prog/modules/gt9xx_touch.ko gtp_i2c_bus_num=0 gtp_x_coords_min=0 gtp_y_coords_min=0 gtp_x_coords_max=800 gtp_y_coords_max=480 gtp_x_coords_flip=0 gtp_y_coords_flip=0 gtp_x_y_coords_exchange=0 gtp_version=0x4 gtp_regulator_name=-1 gtp_power_on_gpio=-1 gtp_reset_gpio=PC08 gtp_irq_gpio=PC07 gtp_max_touch_number=2
 

@@ -821,6 +821,11 @@ class ProbeManager:
         self.probe_helper.use_xy_offsets(True)
         self.rapid_scan_helper = RapidScanHelper(config, self, finalize_cb)
         self._init_faulty_regions(config)
+        # for BED_MESH_CALIBRATE cancel
+        wh = self.printer.lookup_object('webhooks')
+        wh.register_endpoint("bed_mesh_calibrate_cancel", self.bed_mesh_calibrate_cancel)
+    def bed_mesh_calibrate_cancel(self, web_request):
+        self.probe_helper.bed_mesh_calibrate_cancel = True
 
     def _init_faulty_regions(self, config):
         for i in list(range(1, 100, 1)):

@@ -257,20 +257,32 @@ class GCodeDispatch:
         r'(?P<args>[^#*;]*?)'
         r'\s*(?:[#*;].*)?$')
     def _get_extended_params(self, gcmd):
-        m = self.extended_r.match(gcmd.get_commandline())
-        if m is None:
-            raise self.error("Malformed command '%s'"
-                             % (gcmd.get_commandline(),))
-        eargs = m.group('args')
-        try:
-            eparams = [earg.split('=', 1) for earg in shlex.split(eargs)]
-            eparams = { k.upper(): v for k, v in eparams }
-            gcmd._params.clear()
-            gcmd._params.update(eparams)
-            return gcmd
-        except ValueError as e:
-            raise self.error("Malformed command '%s'"
-                             % (gcmd.get_commandline(),))
+        rawparams = gcmd.get_raw_command_parameters()
+
+        # Fast path for simple KEY=VALUE parameters.
+        # Avoid shlex's poor performance on very large tokens.
+        if not any(c in rawparams for c in "\"'\\#;") and len(rawparams) > 8 * 1024:
+            try:
+                eparams = [earg.split('=', 1)
+                           for earg in rawparams.split()]
+                eparams = {k.upper(): v for k, v in eparams}
+            except ValueError:
+                raise self.error(
+                    "Malformed command '%s'" % (gcmd.get_commandline(),))
+        else:
+            s = shlex.shlex(rawparams, posix=True)
+            s.whitespace_split = True
+            s.commenters = '#;'
+            try:
+                eparams = [earg.split('=', 1) for earg in s]
+                eparams = {k.upper(): v for k, v in eparams}
+            except ValueError:
+                raise self.error(
+                    "Malformed command '%s'" % (gcmd.get_commandline(),))
+
+        gcmd._params.clear()
+        gcmd._params.update(eparams)
+        return gcmd
     # G-Code special command handlers
     def cmd_default(self, gcmd):
         cmd = gcmd.get_command()
