@@ -45,7 +45,7 @@ if [ -f "$WORK_DIR/IAPCommand" ];then
 			do
 	                echo "burn eBoard M3 firmware..."
 	                rm -f "$UPDATE_LOG_DIR/UPDATA_FIRMWARE_EBOARD_M3.log"
-	                "$WORK_DIR/IAPCommand" "$WORK_DIR/$MCU_EBOARD_M3" /dev/ttyS5 >> "$UPDATE_LOG_DIR/UPDATA_FIRMWARE_EBOARD_M3.log" 2>&1
+	                "$WORK_DIR/IAPCommand" "$WORK_DIR/$MCU_EBOARD_M3" /dev/ttyS5 115200 460800 >> "$UPDATE_LOG_DIR/UPDATA_FIRMWARE_EBOARD_M3.log" 2>&1
 	                sync
 	                
 					if [ -f "$UPDATE_LOG_DIR/UPDATA_FIRMWARE_EBOARD_M3.log" ];then
