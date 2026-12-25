@@ -31,6 +31,12 @@ FIND_NO = 3
 FIND_PRINT_END = 4
 
 class VirtualSD:
+    # 正常 pressure_advance 上限（秒），与 kinematics/extruder.py 的
+    # pressure_advance_max 保持一致；超过此值且未达到哨兵阈值（>10）
+    # 的 T 值视为异常，在源头拦截（回退为哨兵，不覆盖 gcode 原始 PA）
+    PA_ADVANCE_MAX = 1.0
+    PA_ADVANCE_SENTINEL = 99.0
+
     def __init__(self, config):
         self.printer = config.get_printer()
         self.printer.register_event_handler("klippy:shutdown",
@@ -49,8 +55,7 @@ class VirtualSD:
         self.work_timer = None
         self.load_channel = 0
         self.print_channel = 0
-        self.speed_factor = 100
-        self.speed_factor_enable = 0
+        self.jump_m220_flag = 0
         self.change_filament = False
         self.enable_ffm = False
         self.channel_x = 0.0;
@@ -69,7 +74,15 @@ class VirtualSD:
         self.pa_value_t3 = 99.0
         self.m104 = b"M104"
         self.m109 = b"M109"
+        self.m141 = b"M141"
+        self.m191 = b"M191"
         self.set_velocity_limit = ""
+        # fp add: ignore M106 P3 (chamber fan) while the chamber is heating.
+        # "chamber heating" is tracked via M141 / M191 target temperature
+        # (S>0) in the sliced gcode stream.
+        self.chamber_heat = False
+        self.ignore_fan_when_chamberHeat = config.getboolean(
+            'ignore_fan_when_chamberHeat', True)
         self.channel_pause_z = "0.0";
         self.channel_pause_x = "0.0";
         self.channel_pause_y = "0.0";
@@ -81,8 +94,8 @@ class VirtualSD:
         self.g1_lines = []
         self.need_check_ex = False
         self.no_filament_check_ex = False
-        self.gcode_ex_used = ['T99', 'T99', 'T99', 'T99', 'T99', 'T99']
-        self.gcode_ex_used_changed = ['T99', 'T99', 'T99', 'T99', 'T99', 'T99']
+        self.gcode_ex_used = ['T99'] * 100
+        self.gcode_ex_used_changed = ['T99'] * 100
         # fp add for preheat (nozzle pre-heating)
         self.find_flag = FIND_PRINT_END
         self.find_next_fname = None
@@ -142,14 +155,17 @@ class VirtualSD:
             "SET_PA_ADVANCE", self.cmd_SET_PA_ADVANCE,
             desc=self.cmd_SET_PA_ADVANCE_help)
         self.gcode.register_command(
-            "SET_FAN_M106P2", self.cmd_SET_FAN_M106P2,
+            "SET_FAN_CHAMBER", self.cmd_SET_FAN_M106P2,
             desc=self.cmd_SET_FAN_M106P2_help)
         self.gcode.register_command(
             "SET_FAN_M106", self.cmd_SET_FAN_M106,
             desc=self.cmd_SET_FAN_M106_help)
         self.gcode.register_command(
-            "SET_SPEED_PERCENT", self.cmd_SET_SPEED_PERCENT,
-            desc=self.cmd_SET_SPEED_PERCENT_help)    
+            "SDCARD_SET_JUMP_M220", self.cmd_SET_JUMP_M220,
+            desc=self.cmd_SET_JUMP_M220_help)
+        self.gcode.register_command(
+            "SDCARD_SET_AUTO_FEED_EX", self.cmd_SDCARD_SET_AUTO_FEED_EX,
+            desc=self.cmd_SDCARD_SET_AUTO_FEED_EX_help)
     def handle_shutdown(self):
         if self.work_timer is not None:
             self.must_pause_work = True
@@ -308,6 +324,16 @@ class VirtualSD:
         ex = gcmd.get("EXTRUDER")
         self.gcode_ex_used_changed[index] = ex
     cmd_SDCARD_SET_NEED_CHECK_EX_help = "enable check extrude when print"
+    def cmd_SDCARD_SET_AUTO_FEED_EX(self, gcmd):
+        src = gcmd.get("SRC")
+        target = gcmd.get("TARGET")
+        try:
+            i_base = self.gcode_ex_used_changed.index(src)
+        except ValueError:
+            i_base = -1
+        if i_base >= 0:
+            self.gcode_ex_used_changed[i_base] = target
+    cmd_SDCARD_SET_AUTO_FEED_EX_help = "reset extruder from auto feed used_changed[]"
     def cmd_SDCARD_SET_NEED_CHECK_EX(self, gcmd):
         enable = gcmd.get_int('CHECK')
         self.need_check_ex = False
@@ -326,12 +352,27 @@ class VirtualSD:
         if enable == 1:
             self.enable_ffm = True
     def cmd_SET_PA_ADVANCE(self, gcmd):
-        self.pa_value_t0 = gcmd.get_float('T0')
-        self.pa_value_t1 = gcmd.get_float('T1')
-        self.pa_value_t2 = gcmd.get_float('T2')
-        self.pa_value_t3 = gcmd.get_float('T3')
+        self.pa_value_t0 = self._sanitize_pa_value(gcmd.get_float('T0'), 'T0')
+        self.pa_value_t1 = self._sanitize_pa_value(gcmd.get_float('T1'), 'T1')
+        self.pa_value_t2 = self._sanitize_pa_value(gcmd.get_float('T2'), 'T2')
+        self.pa_value_t3 = self._sanitize_pa_value(gcmd.get_float('T3'), 'T3')
         self.pa_enable = gcmd.get_int('ENABLE')
         logging.info("set advance pa_value: (%f), (%f), (%f), (%f)",self.pa_value_t0,self.pa_value_t1,self.pa_value_t2,self.pa_value_t3)
+
+    def _sanitize_pa_value(self, value, name):
+        # 哨兵值（> 10）表示"不覆盖，使用 gcode 原始 PA"，原样保留
+        if value > 10.0:
+            return value
+        # 正常范围 [0, PA_ADVANCE_MAX]
+        if 0.0 <= value <= self.PA_ADVANCE_MAX:
+            return value
+        # 异常值（负数、以及 PA_ADVANCE_MAX ~ 10 之间的值）：
+        # 回退为哨兵，避免异常 PA 生效
+        logging.info(
+            "virtual_sdcard: PA %s=%.3f out of range [0, %.3f], "
+            "fallback to sentinel (no override)",
+            name, value, self.PA_ADVANCE_MAX)
+        return self.PA_ADVANCE_SENTINEL
     cmd_SET_PA_ADVANCE_help = "print change pa value"
     def cmd_SET_FAN_M106P2(self, gcmd):
         self.adjust_M106P2 = gcmd.get_int('ADJUSTED')
@@ -341,10 +382,9 @@ class VirtualSD:
         self.adjust_M106 = gcmd.get_int('ADJUSTED')
         self.factor_M106 = gcmd.get_int('FACTOR')
     cmd_SET_FAN_M106_help = "print change M106"
-    def cmd_SET_SPEED_PERCENT(self, gcmd):
-        self.speed_factor = gcmd.get_int('PERCENT')
-        self.speed_factor_enable = gcmd.get_int('ENABLE')
-    cmd_SET_SPEED_PERCENT_help = "print change speed M220 Sxx"
+    def cmd_SET_JUMP_M220(self, gcmd):
+        self.jump_m220_flag = gcmd.get_int('ENABLE')
+    cmd_SET_JUMP_M220_help = "set jump M220 Sxx gcode flag"
     def cmd_M20(self, gcmd):
         # List SD card
         files = self.get_file_list()
@@ -621,7 +661,6 @@ class VirtualSD:
         f.close()
         f = None
     # fp add for preheat (nozzle pre-heating) - end
-
     # Background work timer
     def work_handler(self, eventtime):
         logging.info("Starting SD card print (position %d)", self.file_position)
@@ -650,6 +689,12 @@ class VirtualSD:
         seek_pos = self.file_position
         self.find_flag = FIND_OK
         self.has_preheat = False
+        # fp add: reset chamber-heat state at the start of every print /
+        # resume. The flag is tracked purely by parsing the gcode stream
+        # line-by-line (see the M141/M191 handling in the dispatch loop), so
+        # no whole-file prescan is needed. See the chamber-fan logic in the
+        # M106 handling below.
+        self.chamber_heat = False
         # end
         while not self.must_pause_work:
             if not lines:
@@ -741,6 +786,32 @@ class VirtualSD:
 
                 raw = line.lstrip()
                 c0 = raw[:1]
+                # track chamber-heat state from M141/M191 target
+                # temperature in the sliced gcode stream. S>0 raises the flag
+                # and immediately turns the chamber fan off (M106 P3 S0), so
+                # a fan command that appeared EARLIER in the file is also
+                # suppressed - the two command types do not have to appear in
+                # any particular order. S0 clears the flag (fan commands are
+                # allowed again).
+                if c0 == b"M" and (self.m141 in line or self.m191 in line):
+                    # Strip comments first so "; M141 S70" style descriptions
+                    # in the stream do not flip the flag. Match M141/M191 as a
+                    # whole command token (not just a substring) so prefixes
+                    # like M1410 do not get mistaken for the chamber command.
+                    c_line = line
+                    c_pos = c_line.find(b';')
+                    if c_pos != -1:
+                        c_line = c_line[:c_pos]
+                    if re.match(rb'^\s*M(141|191)(\s|$)', c_line):
+                        c_match = _REGEX_S_VALUE.search(c_line)
+                        if c_match:
+                            self.chamber_heat = int(c_match.group(1)) > 0
+                            if self.chamber_heat \
+                                    and self.ignore_fan_when_chamberHeat:
+                                # A fan command may have already been processed
+                                # (it can appear before the chamber command in
+                                # the file), so force the chamber fan off now.
+                                self.gcode.run_script("M106 P3 S0")
                 is_linear_move = (
                     len(raw) > 1 and raw.startswith((b'G0', b'G1'))
                     and (len(raw) <= 2
@@ -775,12 +846,25 @@ class VirtualSD:
                             self.gcode.run_script(f"SET_PRESSURE_ADVANCE ADVANCE={pa_value}")
                         self.file_position = self.next_file_position
                         continue
-
+                if c0 == b"M" and b'M220' in line:
+                    if self.jump_m220_flag:
+                        self.file_position = self.next_file_position
+                        continue
                 if c0 == b"M" and b'M106' in line:
                     comment_pos = line.find(b';')
                     if comment_pos != -1:
                         line = line[:comment_pos]
                     line = line.strip()
+                    # ignore M106 P3 (chamber fan) while the chamber is
+                    # heating. The chamber target temperature is raised by
+                    # M141/M191 in the same gcode stream, and the chamber fan
+                    # would fight the heater, so the sliced fan command is
+                    # dropped here (checked after stripping comments to match
+                    # the P2/P handling below).
+                    if (self.ignore_fan_when_chamberHeat and self.chamber_heat
+                        and b'P3' in line):
+                        self.file_position = self.next_file_position
+                        continue
                     s_match = _REGEX_S_VALUE.search(line)
                     if s_match:
                         speed = int(s_match.group(1))
